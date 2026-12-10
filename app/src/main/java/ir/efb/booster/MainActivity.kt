@@ -6,11 +6,14 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.VpnService
 import android.os.BatteryManager
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -118,6 +121,7 @@ private fun BoosterDashboard() {
                         Text("این عدد پینگ سرور مسابقه eFootball نیست.", color = Muted, fontSize = 11.sp)
                     }
                 }
+                GameDnsCard()
                 Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(20.dp)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("آمادگی پیش از مسابقه", color = Green, fontSize = 17.sp, fontWeight = FontWeight.Bold)
@@ -214,6 +218,114 @@ private fun BoosterDashboard() {
             }
         }
     }
+}
+
+
+@androidx.compose.runtime.Composable
+private fun GameDnsCard() {
+    val context = LocalContext.current
+    val servers = listOf("Cloudflare" to "1.1.1.1", "Google" to "8.8.8.8", "Quad9" to "9.9.9.9")
+    var selected by remember { mutableStateOf("1.1.1.1") }
+    var testingDns by remember { mutableStateOf(false) }
+    var dnsResult by remember { mutableStateOf("هنوز آزمایش نشده") }
+    var vpnActive by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("DNS فقط برای eFootball اعمال می‌شود.") }
+    val scope = rememberCoroutineScope()
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            val intent = Intent(context, GameDnsVpnService::class.java).apply {
+                action = GameDnsVpnService.ACTION_START
+                putExtra(GameDnsVpnService.EXTRA_DNS, selected)
+            }
+            context.startService(intent)
+            vpnActive = true
+            status = "DNS انتخاب‌شده برای eFootball فعال شد."
+        } else status = "اجازه VPN داده نشد؛ DNS فعال نشد."
+    }
+    Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(20.dp)) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Game DNS • فقط برای eFootball", color = Green, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            Text("DNS را آزمایش کن و فقط درخواست‌های DNS بازی را از سرویس انتخابی عبور بده.", color = Muted, fontSize = 12.sp)
+            servers.forEach { server ->
+                Button(onClick = { selected = server.second }, modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = if (selected == server.second) Cyan else Color(0xFF203047),
+                        contentColor = if (selected == server.second) Background else Color.White),
+                    shape = RoundedCornerShape(12.dp)) {
+                    Text("${server.first}  •  ${server.second}", fontWeight = FontWeight.Bold)
+                }
+            }
+            Button(onClick = {
+                if (!testingDns) scope.launch {
+                    testingDns = true
+                    dnsResult = "در حال آزمایش سه DNS…"
+                    val results = withContext(Dispatchers.IO) {
+                        servers.mapNotNull { item -> dnsProbe(item.second)?.let { Triple(item.first, item.second, it) } }
+                    }
+                    if (results.isEmpty()) dnsResult = "پاسخی دریافت نشد؛ شبکه یا فایروال را بررسی کن."
+                    else {
+                        val best = results.minBy { it.third }
+                        selected = best.second
+                        dnsResult = "بهترین پاسخ آزمایشی: ${best.first} — ${best.third} ms"
+                    }
+                    testingDns = false
+                }
+            }, enabled = !testingDns && !vpnActive, modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF29445D))) {
+                Text(if (testingDns) "در حال آزمایش…" else "آزمایش و انتخاب سریع‌ترین DNS", color = Color.White)
+            }
+            Text(dnsResult, color = Cyan, fontSize = 13.sp)
+            Button(onClick = {
+                if (vpnActive) {
+                    context.stopService(Intent(context, GameDnsVpnService::class.java))
+                    vpnActive = false
+                    status = "DNS بازی غیرفعال شد."
+                } else {
+                    try {
+                        context.packageManager.getPackageInfo("jp.konami.pesam", 0)
+                        val prepareIntent = VpnService.prepare(context)
+                        if (prepareIntent == null) {
+                            val intent = Intent(context, GameDnsVpnService::class.java).apply {
+                                action = GameDnsVpnService.ACTION_START
+                                putExtra(GameDnsVpnService.EXTRA_DNS, selected)
+                            }
+                            context.startService(intent)
+                            vpnActive = true
+                            status = "DNS انتخاب‌شده برای eFootball فعال شد."
+                        } else permissionLauncher.launch(prepareIntent)
+                    } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+                        status = "بازی eFootball روی گوشی پیدا نشد."
+                    }
+                }
+            }, modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = if (vpnActive) Color(0xFF9A3C48) else Green, contentColor = Background)) {
+                Text(if (vpnActive) "خاموش کردن Game DNS" else "فعال‌سازی DNS برای بازی", fontWeight = FontWeight.Bold)
+            }
+            Text(status, color = if (vpnActive) Green else Muted, fontSize = 12.sp)
+            Text("این قابلیت فقط درخواست‌های DNS بازی را هدایت می‌کند؛ مسیر بسته‌های مسابقه و پینگ سرور Konami را تغییر نمی‌دهد.",
+                color = Muted, fontSize = 10.sp, lineHeight = 15.sp)
+        }
+    }
+}
+
+private fun dnsProbe(server: String): Long? {
+    return try {
+        val name = byteArrayOf(0x07,0x65,0x78,0x61,0x6d,0x70,0x6c,0x65,0x03,0x63,0x6f,0x6d,0x00,0x00,0x01,0x00,0x01)
+        val query = ByteArray(12 + name.size)
+        query[0] = 0x51
+        query[1] = 0x7A
+        query[2] = 0x01
+        query[5] = 0x01
+        System.arraycopy(name, 0, query, 12, name.size)
+        DatagramSocket().use { socket ->
+            socket.soTimeout = 1600
+            val start = System.nanoTime()
+            socket.send(DatagramPacket(query, query.size, InetAddress.getByName(server), 53))
+            val buffer = ByteArray(1500)
+            val response = DatagramPacket(buffer, buffer.size)
+            socket.receive(response)
+            if (response.length < 12) null else (System.nanoTime() - start) / 1_000_000
+        }
+    } catch (_: Exception) { null }
 }
 
 @androidx.compose.runtime.Composable
