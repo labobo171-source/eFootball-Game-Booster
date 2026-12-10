@@ -43,6 +43,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlinx.coroutines.withContext
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -60,6 +62,15 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private data class DiagnosticReport(
+    val average: Long?,
+    val jitter: Long?,
+    val lossPercent: Int,
+    val minimum: Long?,
+    val maximum: Long?,
+    val rating: String
+)
+
 private data class DeviceStats(
     val network: String = "در حال بررسی",
     val down: Int = 0,
@@ -76,6 +87,10 @@ private fun BoosterDashboard() {
     val context = LocalContext.current
     var stats by remember { mutableStateOf(DeviceStats()) }
     var mode by remember { mutableStateOf("متعادل") }
+    val scope = rememberCoroutineScope()
+    var testing by remember { mutableStateOf(false) }
+    var progress by remember { mutableStateOf(0) }
+    var testResult by remember { mutableStateOf<DiagnosticReport?>(null) }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -100,6 +115,52 @@ private fun BoosterDashboard() {
                         Text("تأخیر آزمایشی TCP به 1.1.1.1:443", color = Muted, fontSize = 11.sp)
                         Text(stats.latency, color = Cyan, fontSize = 34.sp, fontWeight = FontWeight.ExtraBold)
                         Text("این عدد پینگ سرور مسابقه eFootball نیست.", color = Muted, fontSize = 11.sp)
+                    }
+                }
+                Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(20.dp)) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("آمادگی پیش از مسابقه", color = Green, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                        Text("آزمون چندمرحله‌ای تأخیر، نوسان و قطع اتصال", color = Muted, fontSize = 12.sp)
+                        Button(
+                            onClick = {
+                                if (!testing) scope.launch {
+                                    testing = true
+                                    progress = 0
+                                    testResult = null
+                                    val values = mutableListOf<Long>()
+                                    repeat(8) { index ->
+                                        val sample = withContext(Dispatchers.IO) { probeLatency() }
+                                        if (sample != null) values.add(sample)
+                                        progress = index + 1
+                                        if (index < 7) delay(300)
+                                    }
+                                    val loss = ((8 - values.size) * 100) / 8
+                                    val avg = if (values.isEmpty()) null else values.average().toLong()
+                                    val jitter = if (values.size < 2) null else values.zipWithNext { a, b -> abs(a - b) }.average().toLong()
+                                    val rating = when {
+                                        values.isEmpty() -> "اتصال ناموفق"
+                                        loss > 10 || (jitter ?: 0) > 40 -> "ناپایدار"
+                                        (avg ?: 999) > 150 || loss > 0 || (jitter ?: 0) > 25 -> "متوسط"
+                                        else -> "اتصال آزمایشی پایدار"
+                                    }
+                                    testResult = DiagnosticReport(avg, jitter, loss, values.minOrNull(), values.maxOrNull(), rating)
+                                    testing = false
+                                }
+                            },
+                            enabled = !testing,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(containerColor = Cyan, contentColor = Background)
+                        ) {
+                            Text(if (testing) "در حال آزمایش " + progress + " از ۸" else "شروع تست اتصال قبل از مسابقه")
+                        }
+                        testResult?.let { result ->
+                            Text(result.rating, color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                            Text("میانگین تأخیر: " + (result.average?.toString() ?: "—") + " ms", color = Cyan)
+                            Text("نوسان Jitter: " + (result.jitter?.toString() ?: "—") + " ms", color = Color.White)
+                            Text("تلاش ناموفق: " + result.lossPercent + "%", color = Color.White)
+                            Text("کمترین/بیشترین: " + (result.minimum?.toString() ?: "—") + " / " + (result.maximum?.toString() ?: "—") + " ms", color = Color.White)
+                            Text("این آزمون TCP به 1.1.1.1 است؛ پینگ یا Packet Loss سرور eFootball را اندازه نمی‌گیرد.", color = Muted, fontSize = 10.sp)
+                        }
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
@@ -207,11 +268,7 @@ private fun readStats(context: Context): DeviceStats {
 private fun probeLatency(): Long? {
     return try {
         val start = System.nanoTime()
-        Socket().use { socket ->
-            socket.connect(InetSocketAddress("1.1.1.1", 443), 1400)
-        }
+        Socket().use { socket -> socket.connect(InetSocketAddress("1.1.1.1", 443), 1800) }
         (System.nanoTime() - start) / 1_000_000
-    } catch (_: Exception) {
-        null
-    }
+    } catch (_: Exception) { null }
 }
